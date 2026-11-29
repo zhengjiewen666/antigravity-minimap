@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const http = require('http');
+const { execFile } = require('child_process');
 
 // 静默守护模式下，安全处理断开的管道输出，防止无终端窗口时抛出 EPIPE 崩溃
 if (process.stdout) process.stdout.on('error', () => {});
@@ -31,10 +32,17 @@ let lastConvId = null;
 let lastPromptsHash = '';
 let ws = null;
 let reconnectTimer = null;
+let loopSyncTimer = null;
+let loopSyncGen = 0;
+let antigravityMonitorTimer = null;
+let isShuttingDown = false;
+let checkingAntigravityExit = false;
+let isScanningForks = false;
 let lastFlagsChecked = 0;
 let lastForksScan = 0;
 let lastAutoArchiveTime = 0;
 let isAutoArchiving = false;
+const transcriptCache = new Map();
 
 // 分支管理与元数据持久化
 const metaFilePath = path.join(process.env.USERPROFILE, '.gemini', 'antigravity', 'forks_meta.json');
@@ -63,96 +71,134 @@ function savePersistedForks() {
 
 loadPersistedForks();
 
-function scanForks() {
-  const brainDir = path.join(process.env.USERPROFILE, '.gemini', 'antigravity', 'brain');
-  if (!fs.existsSync(brainDir)) return;
+async function scanForks() {
+  if (isScanningForks) return;
+  isScanningForks = true;
 
-  const entries = fs.readdirSync(brainDir, { withFileTypes: true });
-  const convMap = {};
+  try {
+    const brainDir = path.join(process.env.USERPROFILE, '.gemini', 'antigravity', 'brain');
+    if (!fs.existsSync(brainDir)) return;
 
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const cid = e.name;
-    const tPath = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
-    if (!fs.existsSync(tPath)) continue;
+    const entries = await fs.promises.readdir(brainDir, { withFileTypes: true });
+    const activeIds = new Set();
+    const convMap = {};
+    let parsedCount = 0;
 
-    try {
-      const stat = fs.statSync(path.join(brainDir, cid));
-      const content = fs.readFileSync(tPath, 'utf8');
-      const lines = content.split('\n').filter(Boolean);
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const cid = e.name;
+      activeIds.add(cid);
+      const tPath = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
 
-      const prompts = [];
-      let firstPromptTime = null;
+      try {
+        const tStat = await fs.promises.stat(tPath);
+        let item = transcriptCache.get(cid);
 
-      for (const line of lines) {
-        try {
-          const o = JSON.parse(line);
-          if (o.source === 'USER_EXPLICIT' && o.type === 'USER_INPUT') {
-            let text = o.content || '';
-            const m = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-            if (m) text = m[1].trim();
-            if (text) {
-              if (!firstPromptTime) firstPromptTime = o.created_at;
-              prompts.push(text);
-            }
+        if (!item || item.mtimeMs !== tStat.mtimeMs || item.size !== tStat.size) {
+          const dirStat = await fs.promises.stat(path.join(brainDir, cid));
+          const content = await fs.promises.readFile(tPath, 'utf8');
+          const lines = content.split('\n').filter(Boolean);
+
+          const prompts = [];
+          let firstPromptTime = null;
+
+          for (const line of lines) {
+            try {
+              const o = JSON.parse(line);
+              if (o.source === 'USER_EXPLICIT' && o.type === 'USER_INPUT') {
+                let text = o.content || '';
+                const m = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+                if (m) text = m[1].trim();
+                if (text) {
+                  if (!firstPromptTime) firstPromptTime = o.created_at;
+                  prompts.push(text);
+                }
+              }
+            } catch (err) {}
           }
-        } catch (err) {}
-      }
 
-      if (prompts.length > 0) {
-        const rootKey = (firstPromptTime || 'unknown') + '::' + prompts[0].slice(0, 40);
-        if (!convMap[rootKey]) convMap[rootKey] = [];
-        convMap[rootKey].push({
-          convId: cid,
-          birthtime: stat.birthtime.getTime(),
-          prompts
-        });
-      }
-    } catch (err) {}
-  }
+          item = {
+            mtimeMs: tStat.mtimeMs,
+            size: tStat.size,
+            birthtime: dirStat.birthtime.getTime(),
+            rootKey: prompts.length > 0 ? ((firstPromptTime || 'unknown') + '::' + prompts[0].slice(0, 40)) : null,
+            prompts
+          };
+          transcriptCache.set(cid, item);
 
-  const forks = {};
-  const parents = {};
-
-  for (const [key, group] of Object.entries(convMap)) {
-    if (group.length > 1) {
-      group.sort((a, b) => a.birthtime - b.birthtime);
-      const root = group[0];
-      for (let i = 1; i < group.length; i++) {
-        const fork = group[i];
-        let shared = 0;
-        const max = Math.min(root.prompts.length, fork.prompts.length);
-        while (shared < max && root.prompts[shared] === fork.prompts[shared]) {
-          shared++;
+          parsedCount++;
+          if (parsedCount % 20 === 0) {
+            await new Promise(r => setImmediate(r));
+          }
         }
-        forks[fork.convId] = {
-          parentConvId: root.convId,
-          forkRound: shared,
-          forkPrompt: fork.prompts[shared - 1] ? fork.prompts[shared - 1].slice(0, 40) : null,
-          rootTitle: root.prompts[0].slice(0, 30)
-        };
 
-        if (!parents[root.convId]) {
-          parents[root.convId] = { forkCount: 0, forks: [] };
+        if (item.prompts.length > 0 && item.rootKey) {
+          if (!convMap[item.rootKey]) convMap[item.rootKey] = [];
+          convMap[item.rootKey].push({
+            convId: cid,
+            birthtime: item.birthtime,
+            prompts: item.prompts
+          });
         }
-        parents[root.convId].forkCount++;
-        parents[root.convId].forks.push({
-          forkConvId: fork.convId,
-          forkRound: shared
-        });
+      } catch (err) {}
+    }
+
+    for (const cachedId of transcriptCache.keys()) {
+      if (!activeIds.has(cachedId)) {
+        transcriptCache.delete(cachedId);
       }
     }
+
+    const forks = {};
+    const parents = {};
+
+    for (const [key, group] of Object.entries(convMap)) {
+      if (group.length > 1) {
+        group.sort((a, b) => a.birthtime - b.birthtime);
+        const root = group[0];
+        for (let i = 1; i < group.length; i++) {
+          const fork = group[i];
+          let shared = 0;
+          const max = Math.min(root.prompts.length, fork.prompts.length);
+          while (shared < max && root.prompts[shared] === fork.prompts[shared]) {
+            shared++;
+          }
+          forks[fork.convId] = {
+            parentConvId: root.convId,
+            forkRound: shared,
+            forkPrompt: fork.prompts[shared - 1] ? fork.prompts[shared - 1].slice(0, 40) : null,
+            rootTitle: root.prompts[0].slice(0, 30)
+          };
+
+          if (!parents[root.convId]) {
+            parents[root.convId] = { forkCount: 0, forks: [] };
+          }
+          parents[root.convId].forkCount++;
+          parents[root.convId].forks.push({
+            forkConvId: fork.convId,
+            forkRound: shared
+          });
+        }
+      }
+    }
+
+    const nextForks = Object.assign({}, cachedForks, forks);
+    const nextParents = Object.assign({}, cachedParents, parents);
+    const changed = JSON.stringify(nextForks) !== JSON.stringify(cachedForks) ||
+                    JSON.stringify(nextParents) !== JSON.stringify(cachedParents);
+    cachedForks = nextForks;
+    cachedParents = nextParents;
+    if (changed) {
+      savePersistedForks();
+    }
+    lastForksScan = Date.now();
+    if (parsedCount > 0 || changed) {
+      log(`Scanned ${entries.length} convs (updated ${parsedCount}): identified ${Object.keys(cachedForks).length} forks, ${Object.keys(cachedParents).length} parents`);
+    }
+  } finally {
+    isScanningForks = false;
   }
-
-  cachedForks = Object.assign({}, cachedForks, forks);
-  cachedParents = Object.assign({}, cachedParents, parents);
-  savePersistedForks();
-  lastForksScan = Date.now();
-  log(`Scanned ${entries.length} convs: identified ${Object.keys(cachedForks).length} forks, ${Object.keys(cachedParents).length} parents`);
 }
-
-// 启动时先行扫描一次分支关系
-try { scanForks(); } catch(e) {}
 
 // HTTP 单实例锁与健康状态服务 (独占 48899 端口)
 const lockServer = http.createServer((req, res) => {
@@ -635,6 +681,39 @@ const CSS_STYLES = `
   opacity: 0 !important;
   pointer-events: none !important;
 }
+
+/* 专属 Fork 悬浮球 */
+#ag-fork-ball {
+  position: fixed;
+  z-index: 999999;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: rgba(22, 25, 33, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1.5px solid rgba(168, 85, 247, 0.45);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.42), 0 0 12px rgba(168, 85, 247, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #c084fc;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+#ag-fork-ball:hover {
+  color: #e9d5ff;
+  border-color: rgba(192, 132, 252, 0.85);
+  box-shadow: 0 6px 24px rgba(168, 85, 247, 0.45);
+  transform: scale(1.08);
+}
+#ag-fork-ball.dragging {
+  cursor: grabbing !important;
+  transform: scale(1.12) !important;
+  transition: none !important;
+}
 `;
 
 const FORK_SVG = `<svg viewBox="0 -960 960 960" width="12" height="12" fill="currentColor"><path d="M530-140V-290.77q-18.77-68.62-66-101.81T360.85-425.77q-16.39,0-33.15,1.88t-32.77,4.65l73.39,74l-42.15,42.15L180-449.23L326.15-595.38l42.15,42.15l-73.39,74q14.77-2.77 30.54-4.15t32.92-1.38q49.39,0 93.96,18.69T530-407.54V-704.69l-74,74l-42.15-42.77L560-819.61L706.15-673.46L664-631.31l-74-73.39V-140H530Z"/></svg> <span>分叉</span>`;
@@ -645,7 +724,55 @@ function getPort() {
   return fs.readFileSync(activePortFile, 'utf-8').trim().split('\n')[0];
 }
 
+function isAntigravityRunning() {
+  return new Promise((resolve) => {
+    execFile(
+      'tasklist',
+      ['/FI', 'IMAGENAME eq Antigravity.exe', '/FO', 'CSV', '/NH'],
+      { windowsHide: true, timeout: 3000 },
+      (err, stdout) => {
+        if (err) return resolve(true);
+        resolve(/Antigravity\.exe/i.test(stdout || ''));
+      }
+    );
+  });
+}
+
+function shutdownDaemon(reason) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  log(`[Lifecycle] Shutting down daemon: ${reason}`);
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (loopSyncTimer) clearTimeout(loopSyncTimer);
+  if (antigravityMonitorTimer) clearInterval(antigravityMonitorTimer);
+  loopSyncGen++;
+  try { if (ws) ws.close(); } catch (e) {}
+  try { lockServer.close(() => process.exit(0)); } catch (e) { process.exit(0); }
+  setTimeout(() => process.exit(0), 500).unref();
+}
+
+async function checkAntigravityExit(graceMs = 1500) {
+  if (isShuttingDown || checkingAntigravityExit) return;
+  checkingAntigravityExit = true;
+  try {
+    if (graceMs > 0) await new Promise(r => setTimeout(r, graceMs));
+    if (isShuttingDown) return;
+    if (ws && ws.readyState === WebSocket.OPEN) return;
+    const alive1 = await isAntigravityRunning();
+    if (alive1) return;
+    await new Promise(r => setTimeout(r, 1000));
+    if (isShuttingDown) return;
+    const alive2 = await isAntigravityRunning();
+    if (!alive2) {
+      shutdownDaemon('Antigravity.exe exited');
+    }
+  } finally {
+    checkingAntigravityExit = false;
+  }
+}
+
 async function connect() {
+  if (isShuttingDown) return;
   const port = getPort();
   if (!port) {
     scheduleReconnect();
@@ -667,7 +794,12 @@ async function connect() {
       lastConvId = null;
       lastPromptsHash = '';
       lastFlagsChecked = 0;
-      loopSync();
+      if (loopSyncTimer) {
+        clearTimeout(loopSyncTimer);
+        loopSyncTimer = null;
+      }
+      const myGen = ++loopSyncGen;
+      loopSync(myGen);
       // 启动 5 秒后执行首轮超期自动归档检测（>7天未置顶会话）
       setTimeout(() => {
         runAutoArchivePass().catch(err => log('Initial auto-archive error:', err));
@@ -676,11 +808,23 @@ async function connect() {
 
     ws.onclose = () => {
       ws = null;
+      if (loopSyncTimer) {
+        clearTimeout(loopSyncTimer);
+        loopSyncTimer = null;
+      }
+      loopSyncGen++;
+      checkAntigravityExit(1500);
       scheduleReconnect();
     };
 
     ws.onerror = () => {
       ws = null;
+      if (loopSyncTimer) {
+        clearTimeout(loopSyncTimer);
+        loopSyncTimer = null;
+      }
+      loopSyncGen++;
+      checkAntigravityExit(1500);
       scheduleReconnect();
     };
   } catch (e) {
@@ -689,6 +833,7 @@ async function connect() {
 }
 
 function scheduleReconnect() {
+  if (isShuttingDown) return;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, 2000);
 }
@@ -780,6 +925,9 @@ async function ensureForkFlags() {
                 const ss = c.memoizedProps?.value?.core?.storageService || c.memoizedProps?.value?.storageService;
                 if (ss && typeof ss.store === 'function') {
                   ss.store('jetski.developer.customFlagOverrides', val);
+                  if (typeof ss.notify === 'function') {
+                    ss.notify({ 'jetski.developer.customFlagOverrides': val });
+                  }
                   break;
                 }
                 if (c.child) q.push(c.child);
@@ -1079,20 +1227,133 @@ async function ensureClientEnvironment() {
         });
         window.__agGlobalForkObserver.observe(document.body, { childList: true, subtree: true });
       }
+
+      // 专属 Fork 悬浮球：独立于官方特性开关，随时一键分叉当前会话
+      if (!document.getElementById('ag-fork-ball')) {
+        const ball = document.createElement('div');
+        ball.id = 'ag-fork-ball';
+        ball.title = '一键分叉当前对话 (可拖拽移动)';
+        ball.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="9" r="3"/><path d="M6 9v6"/><path d="M18 9c0 3-3 6-12 6"/></svg>';
+
+        let pos = { right: 24, bottom: 90 };
+        try {
+          const saved = JSON.parse(window.localStorage.getItem('ag_fork_ball_pos') || 'null');
+          if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
+            ball.style.left = Math.min(Math.max(8, saved.left), window.innerWidth - 52) + 'px';
+            ball.style.top = Math.min(Math.max(8, saved.top), window.innerHeight - 52) + 'px';
+          } else {
+            ball.style.right = pos.right + 'px';
+            ball.style.bottom = pos.bottom + 'px';
+          }
+        } catch(e) {
+          ball.style.right = '24px';
+          ball.style.bottom = '90px';
+        }
+
+        let isDragging = false, moved = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+        ball.addEventListener('pointerdown', (e) => {
+          isDragging = true;
+          moved = false;
+          startX = e.clientX;
+          startY = e.clientY;
+          const rect = ball.getBoundingClientRect();
+          origLeft = rect.left;
+          origTop = rect.top;
+          ball.style.right = 'auto';
+          ball.style.bottom = 'auto';
+          ball.style.left = origLeft + 'px';
+          ball.style.top = origTop + 'px';
+          ball.classList.add('dragging');
+          ball.setPointerCapture(e.pointerId);
+        });
+        ball.addEventListener('pointermove', (e) => {
+          if (!isDragging) return;
+          const dx = e.clientX - startX;
+          const dy = e.clientY - startY;
+          if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+          if (moved) {
+            const nl = Math.min(Math.max(8, origLeft + dx), window.innerWidth - 52);
+            const nt = Math.min(Math.max(8, origTop + dy), window.innerHeight - 52);
+            ball.style.left = nl + 'px';
+            ball.style.top = nt + 'px';
+          }
+        });
+        ball.addEventListener('pointerup', async (e) => {
+          if (!isDragging) return;
+          isDragging = false;
+          ball.classList.remove('dragging');
+          try { ball.releasePointerCapture(e.pointerId); } catch(err) {}
+          if (moved) {
+            const rect = ball.getBoundingClientRect();
+            try { window.localStorage.setItem('ag_fork_ball_pos', JSON.stringify({ left: rect.left, top: rect.top })); } catch(err) {}
+            return;
+          }
+
+          // 点击触发分叉
+          const convId = (window.location.pathname.split('/c/')[1] || '').split('?')[0] || null;
+          if (convId) {
+            try {
+              const steps = document.querySelectorAll('[data-testid="user-input-step"]').length;
+              window.localStorage.setItem('ag_pending_fork', JSON.stringify({
+                fromConvId: convId,
+                fromRound: steps || 1,
+                fromPrompt: '',
+                time: Date.now()
+              }));
+            } catch(err) {}
+          }
+
+          // 1. 优先点击页面上已渲染的原生分叉按钮
+          const nativeBtns = Array.from(document.querySelectorAll('[aria-label="Fork Conversation"]'));
+          if (nativeBtns.length > 0) {
+            const target = nativeBtns[nativeBtns.length - 1];
+            target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+            target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            return;
+          }
+
+          // 2. 若原生按钮未渲染，直接通过 React Fiber 调用 agentService.forkConversation
+          try {
+            const rootEl = document.getElementById('root');
+            const fKey = rootEl && Object.keys(rootEl).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'));
+            if (fKey) {
+              const q = [rootEl[fKey]];
+              let n = 0;
+              let agentSvc = null;
+              while (q.length > 0 && n < 500) {
+                const c = q.shift(); n++;
+                if (!c) continue;
+                const svc = c.memoizedProps?.agentService || c.memoizedProps?.value?.agentService;
+                if (svc && typeof svc.forkConversation === 'function') {
+                  agentSvc = svc;
+                  break;
+                }
+                if (c.child) q.push(c.child);
+                if (c.sibling) q.push(c.sibling);
+              }
+              if (agentSvc && convId) {
+                await agentSvc.forkConversation(convId);
+              }
+            }
+          } catch(err) {}
+        });
+
+        document.body.appendChild(ball);
+      }
     })()
   `;
   await sendCDP('Runtime.evaluate', { expression: code });
 }
 
-async function loopSync() {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+async function loopSync(gen = loopSyncGen) {
+  if (isShuttingDown || gen !== loopSyncGen || !ws || ws.readyState !== WebSocket.OPEN) return;
 
   try {
     await ensureForkFlags();
 
-    // 定期或按需扫描全量会话分支关系（每 20 秒扫描一次）
-    if (Date.now() - lastForksScan > 20000) {
-      try { scanForks(); } catch(e) {}
+    // 定期或按需异步增量扫描全量会话分支关系（每 20 秒扫描一次，不阻塞主事件循环）
+    if (Date.now() - lastForksScan > 20000 && !isScanningForks) {
+      scanForks().catch(err => log('scanForks error:', err.message));
     }
 
     // 确保侧边栏标记与全局样式常驻
@@ -1155,7 +1416,9 @@ async function loopSync() {
     log('loopSync error:', e.message);
   }
 
-  setTimeout(loopSync, 600);
+  if (!isShuttingDown && gen === loopSyncGen && ws && ws.readyState === WebSocket.OPEN) {
+    loopSyncTimer = setTimeout(() => loopSync(gen), 600);
+  }
 }
 
 async function renderCleanMinimap(convId, prompts, forkInfo, parentInfo) {
@@ -1913,4 +2176,13 @@ async function renderCleanMinimap(convId, prompts, forkInfo, parentInfo) {
   }
 }
 
-connect();
+lockServer.once('listening', () => {
+  loadPersistedForks();
+  scanForks().catch(() => {});
+  connect();
+  antigravityMonitorTimer = setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      checkAntigravityExit(0);
+    }
+  }, 5000);
+});
