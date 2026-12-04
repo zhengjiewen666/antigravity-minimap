@@ -41,6 +41,7 @@ let checkingAntigravityExit = false;
 let isScanningForks = false;
 let lastFlagsChecked = 0;
 let lastForksScan = 0;
+const AUTO_ARCHIVE_ENABLED = false;
 let lastAutoArchiveTime = 0;
 let isAutoArchiving = false;
 const transcriptCache = new Map();
@@ -212,7 +213,8 @@ const lockServer = http.createServer((req, res) => {
       wsConnected: !!(ws && ws.readyState === 1),
       lastPromptsHash,
       forksCount: Object.keys(cachedForks).length,
-      parentsCount: Object.keys(cachedParents).length
+      parentsCount: Object.keys(cachedParents).length,
+      autoArchiveEnabled: AUTO_ARCHIVE_ENABLED
     }));
     return;
   }
@@ -553,10 +555,12 @@ async function connect() {
       }
       const myGen = ++loopSyncGen;
       loopSync(myGen);
-      // 启动 5 秒后执行首轮超期自动归档检测（>7天未置顶会话）
-      setTimeout(() => {
-        runAutoArchivePass().catch(err => log('Initial auto-archive error:', err));
-      }, 5000);
+      if (AUTO_ARCHIVE_ENABLED) {
+        // 启动 5 秒后执行首轮超期自动归档检测（>7天未置顶会话）
+        setTimeout(() => {
+          runAutoArchivePass().catch(err => log('Initial auto-archive error:', err));
+        }, 5000);
+      }
     };
 
     ws.onclose = () => {
@@ -696,6 +700,7 @@ function getDiskAgeDays(convId) {
 
 // 自动归档超过 7 天的历史会话（全天候严格保护置顶内容与当前激活会话）
 async function runAutoArchivePass() {
+  if (!AUTO_ARCHIVE_ENABLED) return;
   if (isAutoArchiving) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   isAutoArchiving = true;
@@ -1354,12 +1359,14 @@ async function loopSync(gen = loopSyncGen) {
     if (info.pendingArchive) {
       try {
         await sendCDP('Runtime.evaluate', { expression: 'window.localStorage.removeItem("ag_trigger_archive")' });
-        runAutoArchivePass().catch(err => log('Triggered auto-archive error:', err));
+        if (AUTO_ARCHIVE_ENABLED) {
+          runAutoArchivePass().catch(err => log('Triggered auto-archive error:', err));
+        }
       } catch(e) {}
     }
 
     // 定期执行超过7天旧会话自动归档（每 5 分钟扫描一次，置顶内容全天候保护）
-    if (Date.now() - lastAutoArchiveTime > 5 * 60 * 1000) {
+    if (AUTO_ARCHIVE_ENABLED && Date.now() - lastAutoArchiveTime > 5 * 60 * 1000) {
       lastAutoArchiveTime = Date.now();
       runAutoArchivePass().catch(err => log('Periodic auto-archive error:', err));
     }
